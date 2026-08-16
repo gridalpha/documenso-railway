@@ -1,53 +1,71 @@
-# Documenso on Railway
+# documenso-railway
 
-[Documenso](https://github.com/documenso/documenso) is an open-source document
-signing platform — a self-hosted alternative to DocuSign. This repository wraps
-the official `documenso/documenso` image with the two pieces of first-boot work
-a Railway deployment cannot ask its operator to do by hand.
+A wrapper image around [Documenso](https://github.com/documenso/documenso) for
+Railway. It is `documenso/documenso:latest` plus one boot step.
 
-## What this image adds
+## Why it exists
 
-**A signing certificate.** Documenso seals every completed document with a
-PKCS#12 certificate and ships none in its image, so a stock deployment starts
-happily and then fails at the moment a document is signed. `entrypoint.sh`
-generates a self-signed certificate on first boot, stores it on the service's
-volume at `/opt/documenso/cert.p12`, and proves it opens before starting the
-server. The passphrase is derived from `NEXT_PRIVATE_ENCRYPTION_KEY` — already
-required, already stable — so the deployment needs no extra variable.
+Documenso digitally signs every completed document with an X.509 keystore
+(`.p12`) and does not ship one. Without it the app starts normally, serves the
+whole UI, and fails at the last step of every envelope. The upstream answer is
+"run these four `openssl` commands and mount the result", which a one-click
+deployment has no way to do — and a keystore is generated, not typed, so it
+cannot be a deploy-time variable either.
 
-Bring your own certificate instead by setting
-`NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS` (base64 of a `.p12`) together with
-`NEXT_PRIVATE_SIGNING_PASSPHRASE`; generation is then skipped entirely. A
-self-signed certificate is cryptographically sound but unknown to Adobe's trust
-list, so readers show *signature validity unknown* — fine for internal use, and
-the reason a production instance should supply a real one.
+`entrypoint.sh` creates one on first boot and reuses it afterwards:
 
-**An admin account.** Documenso only allows a verified email to sign in, and
-verification arrives by email, so a fresh instance with no SMTP transport is
-unreachable. When `DOCUMENSO_ADMIN_EMAIL` and `DOCUMENSO_ADMIN_PASSWORD` are
-set, `bootstrap-admin.sh` waits for `/api/health`, registers that account
-through the app's own signup API, and marks the row verified and `ADMIN`. It is
-idempotent, and does nothing at all when the variables are absent.
+- writes a self-signed keystore to `NEXT_PRIVATE_SIGNING_LOCAL_FILE_PATH`
+  (default `/opt/documenso/cert.p12`), which should be on a Railway volume so it
+  survives redeploys;
+- opens the existing keystore with the configured passphrase on every later boot
+  and reuses it — regenerating only when the passphrase no longer matches, in
+  which case the old file is kept alongside rather than deleted;
+- derives a stable passphrase from `NEXT_PRIVATE_ENCRYPTION_KEY` when
+  `NEXT_PRIVATE_SIGNING_PASSPHRASE` is empty, so the deployment is never left
+  with an unopenable keystore;
+- takes ownership of the mounted volume as root, then drops back to the image's
+  own `nodejs` user (uid 1001) before Documenso starts.
 
-## Variables this image adds
+Set `NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS` to a base64-encoded `.p12` to use
+a certificate from a real CA instead; the entrypoint then generates nothing.
+
+## The first account
+
+Documenso will not sign a user in until their email is verified, and the
+verification link arrives by email — so a fresh deployment would otherwise hand
+its owner a login screen and an inbox to go hunting through.
+`bootstrap-admin.sh` runs once the app answers its own health check: it
+registers `DOCUMENSO_ADMIN_EMAIL` through Documenso's own signup API — which is
+what builds the personal organisation, team and groups behind an account — and
+then marks that single row verified and `ADMIN`. A later boot finds the account
+already registered and changes nothing.
+
+The entrypoint also defaults `NEXT_PRIVATE_ALLOWED_SIGNUP_DOMAINS` to the domain
+of that address, so an instance on a public URL does not accept registrations
+from the whole internet. Override it to widen the list, or set
+`NEXT_PUBLIC_DISABLE_SIGNUP=true` to close registration entirely once the owner
+has their account. Neither affects document recipients: they sign through a
+tokenised link and never create an account.
+
+## Variables it reads
 
 | Variable | Default | Purpose |
-|---|---|---|
-| `DOCUMENSO_ADMIN_EMAIL` | — | Bootstrap admin address. Bootstrap is skipped when unset. |
-| `DOCUMENSO_ADMIN_PASSWORD` | — | Bootstrap admin password. |
-| `DOCUMENSO_ADMIN_NAME` | `Admin` | Display name for that account. |
-| `DOCUMENSO_CERT_DIR` | `/opt/documenso` | Where the generated certificate is kept. Mount the volume here. |
-| `DOCUMENSO_SIGNING_CERT_NAME` | `Documenso` | Common name on the generated certificate. |
-| `DOCUMENSO_SIGNING_CERT_ORG` | `Documenso Self-Hosted` | Organisation on the generated certificate. |
+| --- | --- | --- |
+| `NEXT_PRIVATE_SIGNING_LOCAL_FILE_PATH` | `/opt/documenso/cert.p12` | Where the keystore lives |
+| `NEXT_PRIVATE_SIGNING_PASSPHRASE` | derived from `NEXT_PRIVATE_ENCRYPTION_KEY` | Keystore passphrase |
+| `NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS` | — | Base64 `.p12`; disables generation |
+| `NEXT_PRIVATE_SIGNING_TRANSPORT` | `local` | Anything else disables generation |
+| `DOCUMENSO_CERT_CN` | `$RAILWAY_PUBLIC_DOMAIN` | Certificate common name |
+| `DOCUMENSO_CERT_ORG` | `Documenso Self-Hosted` | Certificate organisation |
+| `DOCUMENSO_CERT_DAYS` | `3650` | Certificate validity |
+| `DOCUMENSO_ADMIN_EMAIL` | — | Owner account created on first boot |
+| `DOCUMENSO_ADMIN_PASSWORD` | — | Password for that account |
+| `DOCUMENSO_ADMIN_NAME` | `Admin` | Display name for that account |
 
-Everything else is upstream's; see
-[the environment reference](https://docs.documenso.com/docs/self-hosting/configuration/environment).
+Every other variable belongs to Documenso itself and is documented in the
+[self-hosting reference](https://docs.documenso.com/docs/self-hosting/configuration/environment).
 
-## Railway notes
+## Upgrading
 
-- Set `RAILWAY_RUN_UID=0`. The entrypoint needs root only to chown the volume
-  mount, then hands the server to the image's own uid 1001.
-- Health check `/api/health`; the app listens on `PORT` (3000).
-- `NEXT_PRIVATE_SIGNING_PASSPHRASE` must not change after the certificate is
-  generated, or the certificate can no longer be opened. The entrypoint warns
-  when that has happened.
+The base image is tracked at `latest`. Redeploying the service rebuilds against
+whatever Documenso has published; nothing in this repo pins a version.
